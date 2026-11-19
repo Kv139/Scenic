@@ -2062,12 +2062,13 @@ class AdapterStateTests(unittest.TestCase):
         simulation._remove_completed_carla_objects()
         self.assertEqual(demoted, [])
 
+    @patch.object(bubble_routing, "bubble_geometry", lambda simulation, roads: None)
     def test_step_synchronizes_before_releasing_old_roads(self):
         simulation = make_simulation()
         simulation.metsr_state.valid_roads = []
         simulation.ego = SimpleNamespace(x=0.0, y=0.0, bubble=None)
         simulation.bubble_size = 25.0
-        simulation._get_bubble_roads = lambda region: []
+        simulation._get_bubble_roads = lambda region=None: []
         helper_patch = patch.object(
             bubble_routing,
             "get_bubble_roads",
@@ -2226,6 +2227,7 @@ class AdapterStateTests(unittest.TestCase):
             [],
         )
 
+    @patch.object(bubble_routing, "bubble_geometry", lambda simulation, roads: None)
     def test_spawn_ego_calls_takeover_once(self):
         simulation = make_simulation()
         simulation.bubble_size = 25.0
@@ -2267,6 +2269,7 @@ class AdapterStateTests(unittest.TestCase):
             ],
         )
 
+    @patch.object(bubble_routing, "bubble_geometry", lambda simulation, roads: None)
     def test_spawn_ego_immediate_freeze_keeps_one_initial_tick(self):
         simulation = make_simulation()
         simulation.bubble_size = 25.0
@@ -2309,6 +2312,7 @@ class AdapterStateTests(unittest.TestCase):
             ],
         )
 
+    @patch.object(bubble_routing, "bubble_geometry", lambda simulation, roads: None)
     def test_spawn_ego_propagates_takeover_failure_without_retry(self):
         simulation = make_simulation()
         simulation.bubble_size = 25.0

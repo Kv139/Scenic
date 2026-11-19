@@ -454,7 +454,7 @@ class Road(LinearElement):
     @distributionFunction
     def sectionAt(self, point: Vectorlike, reject=False) -> Union[RoadSection, None]:
         """Get the `RoadSection` passing through a given point."""
-        return self.network.findPointIn(point, self.sections, reject)
+        return self.network._findPointInCanonical(point, "sections", reject, owner=self)
 
     @distributionFunction
     def laneSectionAt(self, point: Vectorlike, reject=False) -> Union[LaneSection, None]:
@@ -466,19 +466,19 @@ class Road(LinearElement):
     @distributionFunction
     def laneAt(self, point: Vectorlike, reject=False) -> Union[Lane, None]:
         """Get the `Lane` passing through a given point."""
-        return self.network.findPointIn(point, self.lanes, reject)
+        return self.network._findPointInCanonical(point, "lanes", reject, owner=self)
 
     @distributionFunction
     def laneGroupAt(self, point: Vectorlike, reject=False) -> Union[LaneGroup, None]:
         """Get the `LaneGroup` passing through a given point."""
-        return self.network.findPointIn(point, self.laneGroups, reject)
+        return self.network._findPointInCanonical(point, "laneGroups", reject, owner=self)
 
     @distributionFunction
     def crossingAt(
         self, point: Vectorlike, reject=False
     ) -> Union[PedestrianCrossing, None]:
         """Get the :obj:`.PedestrianCrossing` passing through a given point."""
-        return self.network.findPointIn(point, self.crossings, reject)
+        return self.network._findPointInCanonical(point, "crossings", reject, owner=self)
 
     @distributionFunction
     def shiftLanes(self, point: Vectorlike, offset: int) -> Union[Vector, None]:
@@ -547,7 +547,7 @@ class LaneGroup(LinearElement):
     @distributionFunction
     def laneAt(self, point: Vectorlike, reject=False) -> Union[Lane, None]:
         """Get the `Lane` passing through a given point."""
-        return self.network.findPointIn(point, self.lanes, reject)
+        return self.network._findPointInCanonical(point, "lanes", reject, owner=self)
 
 
 @attr.s(auto_attribs=True, kw_only=True, repr=False, eq=False)
@@ -569,7 +569,7 @@ class Lane(_ContainsCenterline, LinearElement):
     @distributionFunction
     def sectionAt(self, point: Vectorlike, reject=False) -> Union[LaneSection, None]:
         """Get the LaneSection passing through a given point."""
-        return self.network.findPointIn(point, self.sections, reject)
+        return self.network._findPointInCanonical(point, "sections", reject, owner=self)
 
 
 @attr.s(auto_attribs=True, kw_only=True, repr=False, eq=False)
@@ -629,7 +629,7 @@ class RoadSection(LinearElement):
     @distributionFunction
     def laneAt(self, point: Vectorlike, reject=False) -> Union[LaneSection, None]:
         """Get the lane section passing through a given point."""
-        return self.network.findPointIn(point, self.lanes, reject)
+        return self.network._findPointInCanonical(point, "lanes", reject, owner=self)
 
 
 @attr.s(auto_attribs=True, kw_only=True, repr=False, eq=False)
@@ -892,6 +892,17 @@ class Network:
     #: Traffic flow vector field aggregated over all roads (0 elsewhere).
     roadDirection: VectorField = None
 
+    #: Derived nearby-road entries, populated lazily and never serialized.
+    bubbleMaps: dict = attr.ib(factory=dict, init=False, repr=False)
+    _bubbleRoadOrder: Optional[dict] = attr.ib(default=None, init=False, repr=False)
+    _bubbleRoadsByUid: Optional[dict] = attr.ib(default=None, init=False, repr=False)
+    # Lazy priorities for the network's canonical topology collections. Unlike the
+    # public findPointIn API, these collections contain only fixed network elements.
+    _pointLookupPriorities: dict = attr.ib(factory=dict, init=False, repr=False)
+
+    # Bound entries across both anchor roads and distances. A dict provides LRU order.
+    _bubbleMapLimit = 128
+
     def __attrs_post_init__(self):
         proxy = weakref.proxy(self)
         for uid, elem in self.elements.items():
@@ -963,13 +974,75 @@ class Network:
         )
         # NOTE: Order matters here; elementAt resolves in this sequence.
 
+    @staticmethod
+    def _validateBubbleDistance(bubble_dist):
+        if not math.isfinite(bubble_dist) or bubble_dist < 0:
+            raise ValueError("bubble distance must be finite and nonnegative")
+
+    def getBubbleMap(self, anchor_road: Road, bubble_dist: float) -> Tuple[Road, ...]:
+        """Return cached whole roads within ``bubble_dist`` of an anchor polygon.
+
+        Uses the network's existing all-element R-tree, then exact polygon distance.
+        Connecting roads are included, and results follow ``allRoads`` order. The
+        distance is to the entire anchor road, so long roads can yield large bubbles.
+        This geometric selection does not impose a connected-component restriction.
+        It is used for co-simulation ownership, independently of vehicle sampling.
+        """
+        self._validateBubbleDistance(bubble_dist)
+        if (
+            not isinstance(anchor_road, Road)
+            or self.elements.get(anchor_road.uid) is not anchor_road
+        ):
+            raise ValueError("bubble anchor must be a Road in this network")
+        key = (anchor_road.uid, float(bubble_dist))
+        if key in self.bubbleMaps:
+            entry = self.bubbleMaps.pop(key)
+            self.bubbleMaps[key] = entry
+            return entry
+
+        if self._bubbleRoadOrder is None:
+            self._bubbleRoadOrder = {}
+            self._bubbleRoadsByUid = {}
+            for index, road in enumerate(self.allRoads):
+                self._bubbleRoadOrder.setdefault(road.uid, index)
+                self._bubbleRoadsByUid.setdefault(road.uid, road)
+        if self._bubbleRoadsByUid.get(anchor_road.uid) is not anchor_road:
+            raise ValueError("bubble anchor must belong to network.allRoads")
+
+        candidates = {}
+        polygon = anchor_road.polygons
+        if not polygon.is_empty:
+            minx, miny, maxx, maxy = polygon.bounds
+            query = shapely.geometry.box(
+                minx - bubble_dist,
+                miny - bubble_dist,
+                maxx + bubble_dist,
+                maxy + bubble_dist,
+            )
+            for index in self._rtree.query(query):
+                element = self.elements[self._uidForIndex[int(index)]]
+                if (
+                    isinstance(element, Road)
+                    and self._bubbleRoadsByUid.get(element.uid) is element
+                    and element.uid not in candidates
+                    and element.polygons.distance(polygon) <= bubble_dist
+                ):
+                    candidates[element.uid] = element
+        roads = tuple(
+            candidates[uid] for uid in sorted(candidates, key=self._bubbleRoadOrder.get)
+        )
+        self.bubbleMaps[key] = roads
+        if len(self.bubbleMaps) > self._bubbleMapLimit:
+            del self.bubbleMaps[next(iter(self.bubbleMaps))]
+        return roads
+
     def _defaultRoadDirection(self, point):
         """Default value for the `roadDirection` vector field.
 
         :meta private:
         """
         point = _toVector(point)
-        elem = self.findPointIn(point, self._nominalDirElems, reject=False)
+        elem = self._findPointInCanonical(point, "_nominalDirElems", reject=False)
         return elem.orientation[point] if elem is not None else 0
 
     #: File extension for cached versions of processed networks.
@@ -1177,9 +1250,25 @@ class Network:
         verbosePrint(f"Loaded cached network in {totalTime:.2f} seconds.")
         return network
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        for name in (
+            "bubbleMaps",
+            "_bubbleRoadOrder",
+            "_bubbleRoadsByUid",
+            "_pointLookupPriorities",
+        ):
+            state.pop(name, None)
+        return state
+
     def __setstate__(self, state):
         # Restore our attributes (default behavior when __setstate__ isn't defined)
         self.__dict__.update(state)
+        # __attrs_post_init__ is not called by pickle, including older .snet files.
+        self.bubbleMaps = {}
+        self._bubbleRoadOrder = None
+        self._bubbleRoadsByUid = None
+        self._pointLookupPriorities = {}
 
         # Reconnect links between network elements
         def reconnect(thing):
@@ -1223,12 +1312,52 @@ class Network:
         are still no matches, we return None, unless **reject** is true, in which case we
         reject the current sample.
         """
+        return self._findPointIn(point, elems, reject)
+
+    def _findPointInCanonical(self, point, collection, reject, *, owner=None):
+        """Look up a concrete point in a fixed, named topology collection.
+
+        Public lookup wrappers resolve random/lazy points before calling here.
+        Keeping the collection inside this helper avoids recursively converting all
+        its elements through toDistribution on each query. Priorities are built once
+        per canonical collection, then selection only examines the R-tree hits.
+        """
+        owner = self if owner is None else owner
+        elems = getattr(owner, collection)
+        if owner is not self:
+            # The road/group is already known. Checking its few children directly
+            # avoids a global spatial query while sampling that road's heading.
+            return self._findPointIn(point, elems, reject, local=True)
+        key = (id(owner), collection)
+        cached = self._pointLookupPriorities.get(key)
+        if cached is None or cached[0] is not elems:
+            priorities = {}
+            for index, elem in enumerate(elems):
+                priorities.setdefault(elem.uid, (index, elem))
+            self._pointLookupPriorities[key] = (elems, priorities)
+        else:
+            priorities = cached[1]
+        return self._findPointIn(point, elems, reject, priorities=priorities)
+
+    def _findPointIn(self, point, elems, reject, *, priorities=None, local=False):
+        """Concrete implementation shared by generic and canonical lookups."""
         point = shapely.geometry.Point(_toVector(point))
 
         def findElementWithin(distance):
             target = point if distance == 0 else point.buffer(distance)
+            if local:
+                return next(
+                    (elem for elem in elems if elem.polygons.intersects(target)), None
+                )
             indices = self._rtree.query(target, predicate="intersects")
-            candidates = {self._uidForIndex[index] for index in indices}
+            if priorities is not None:
+                best = None
+                for index in indices:
+                    candidate = priorities.get(self._uidForIndex[int(index)])
+                    if candidate is not None and (best is None or candidate[0] < best[0]):
+                        best = candidate
+                return None if best is None else best[1]
+            candidates = {self._uidForIndex[int(index)] for index in indices}
             if candidates:
                 for elem in elems:
                     if elem.uid in candidates:
@@ -1274,17 +1403,17 @@ class Network:
         If nothing matches, return `None` (or reject if ``reject=True``).
         """
         point = _toVector(point)
-        return self.findPointIn(point, self._topLevelElements, reject)
+        return self._findPointInCanonical(point, "_topLevelElements", reject)
 
     @distributionMethod
     def roadAt(self, point: Vectorlike, reject=False) -> Union[Road, None]:
         """Get the `Road` passing through a given point."""
-        return self.findPointIn(point, self.allRoads, reject)
+        return self._findPointInCanonical(point, "allRoads", reject)
 
     @distributionMethod
     def laneAt(self, point: Vectorlike, reject=False) -> Union[Lane, None]:
         """Get the `Lane` passing through a given point."""
-        return self.findPointIn(point, self.lanes, reject)
+        return self._findPointInCanonical(point, "lanes", reject)
 
     @distributionMethod
     def laneSectionAt(self, point: Vectorlike, reject=False) -> Union[LaneSection, None]:
@@ -1314,17 +1443,17 @@ class Network:
         self, point: Vectorlike, reject=False
     ) -> Union[Intersection, None]:
         """Get the `Intersection` at a given point."""
-        return self.findPointIn(point, self.intersections, reject)
+        return self._findPointInCanonical(point, "intersections", reject)
 
     @distributionMethod
     def sidewalkAt(self, point: Vectorlike, reject=False) -> Union[Sidewalk, None]:
         """Get the `Sidewalk` at a given point."""
-        return self.findPointIn(point, self.sidewalks, reject)
+        return self._findPointInCanonical(point, "sidewalks", reject)
 
     @distributionMethod
     def shoulderAt(self, point: Vectorlike, reject=False) -> Union[Shoulder, None]:
         """Get the `Shoulder` at a given point."""
-        return self.findPointIn(point, self.shoulders, reject)
+        return self._findPointInCanonical(point, "shoulders", reject)
 
     @distributionMethod
     def nominalDirectionsAt(self, point: Vectorlike, reject=False) -> Tuple[Orientation]:
@@ -1333,7 +1462,7 @@ class Network:
         There can be more than one such direction in an intersection, for example: a car
         at a given point could be going straight, turning left, etc.
         """
-        elem = self.findPointIn(point, self._nominalDirElems, reject)
+        elem = self._findPointInCanonical(point, "_nominalDirElems", reject)
         return elem.nominalDirectionsAt(point) if elem is not None else ()
 
     def show(self, labelIncomingLanes=False, showCurbArrows=False, bubble_roads=None, ego_position=None, metsr_road_lines=None):

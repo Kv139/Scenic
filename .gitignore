@@ -155,3 +155,5 @@ pyinst*
 
 *.gif
 *.png
+/docs/internals
+/tools

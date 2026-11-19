@@ -399,15 +399,35 @@ def apply_road_takeover(state, response, requested):
     rebuild_controlled_physical_segments(state)
 
 
-def collect_metsr_vehicle_data(client, object_to_vehicle_ids):
-    """Query native poses for the supplied object-to-private-ID mapping."""
+def collect_metsr_vehicle_data(client, object_to_vehicle_ids, *, known_states=None):
+    """Query native poses, optionally reusing validated same-phase observations.
+
+    ``known_states`` contains full transformed vehicle-query records keyed by
+    ``(isPrivate, str(vehicleId))``. The caller must discard them after any native
+    mutation or advancement. Boundary route-trail records are not vehicle poses.
+    """
     if not object_to_vehicle_ids:
         return {}
-    _, records = require_vehicle_batch_response(
-        client.query_vehicle(list(object_to_vehicle_ids.values()), True, True),
-        "vehicle",
-        object_to_vehicle_ids.values(),
-    )
+    known_states = {} if known_states is None else known_states
+    if known_states and len(
+        {str(value) for value in object_to_vehicle_ids.values()}
+    ) != len(object_to_vehicle_ids):
+        raise ValueError("Duplicate identities requested for vehicle")
+    records = {}
+    missing_ids = []
+    for vehicle_id in object_to_vehicle_ids.values():
+        key = (True, str(vehicle_id))
+        if key in known_states:
+            records[str(vehicle_id)] = known_states[key]
+        else:
+            missing_ids.append(vehicle_id)
+    if missing_ids:
+        _, observed = require_vehicle_batch_response(
+            client.query_vehicle(missing_ids, True, True),
+            "vehicle",
+            missing_ids,
+        )
+        records.update(observed)
     return {
         obj: records[str(vehicle_id)] for obj, vehicle_id in object_to_vehicle_ids.items()
     }

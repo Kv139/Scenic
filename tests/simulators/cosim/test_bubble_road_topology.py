@@ -13,6 +13,7 @@ from scenic.simulators.cosim import bubble_utils
 class Road:
     def __init__(self, road_id, inside=True):
         self.id = road_id
+        self.uid = road_id
         self.inside = inside
         self.lanes = []
 
@@ -29,9 +30,14 @@ def connect(source, target):
 
 
 def make_topology(roads, intersections=()):
-    return bubble_utils.BubbleTopology.from_network(
-        SimpleNamespace(allRoads=roads, intersections=intersections)
+    roads = tuple(roads)
+    entry = tuple(road for road in roads if road.inside)
+    network = SimpleNamespace(
+        allRoads=roads,
+        intersections=intersections,
+        getBubbleMap=lambda anchor, radius: entry,
     )
+    return bubble_utils.BubbleTopology.from_network(network)
 
 
 class BubbleRoadTopologyTests(unittest.TestCase):
@@ -106,6 +112,8 @@ class BubbleRoadTopologyTests(unittest.TestCase):
             )
         )
         simulation.bubble_topology = topology
+        simulation.workspace = SimpleNamespace(network=topology.network)
+        simulation.bubble_size = 25
         self.assertEqual(
             {road.id for road in bubble_utils.get_bubble_roads(simulation)},
             {"bridge", "bridge_exit"},
@@ -121,6 +129,8 @@ class BubbleRoadTopologyTests(unittest.TestCase):
             )
         )
         simulation.bubble_topology = topology
+        simulation.workspace = SimpleNamespace(network=topology.network)
+        simulation.bubble_size = 25
         self.assertEqual(
             {road.id for road in bubble_utils.get_bubble_roads(simulation)},
             {"bridge", "bridge_exit"},

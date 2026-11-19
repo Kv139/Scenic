@@ -11,7 +11,6 @@ import sys
 import pygame
 
 from scenic.core.object_types import Object
-from scenic.core.regions import CircularRegion
 from scenic.core.simulators import SimulationCreationError
 from scenic.core.vectors import Orientation, Vector
 from scenic.domains.driving.simulators import DrivingSimulation, DrivingSimulator
@@ -33,6 +32,17 @@ except ImportError as e:
     raise ModuleNotFoundError('CARLA scenarios require the "carla" Python package') from e
 
 from scenic.simulators.cosim import bubble_utils
+
+
+def _validate_bubble_size(radius):
+    """Keep co-simulation bubbles strictly positive, including after reconfiguration."""
+    try:
+        radius = float(radius)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("bubble_size must be finite and positive") from None
+    if not math.isfinite(radius) or radius <= 0:
+        raise ValueError("bubble_size must be finite and positive")
+    return radius
 
 
 class CosimSimulator(DrivingSimulator):
@@ -66,6 +76,7 @@ class CosimSimulator(DrivingSimulator):
         metsr_render_freq=None,
         network_metadata=None,
     ):
+        bubble_size = _validate_bubble_size(bubble_size)
         super().__init__()
         self.timestep = timestep
         self.sim_timestep = sim_timestep
@@ -214,6 +225,7 @@ class CosimSimulation(DrivingSimulation):
         metsr_viz_port=8080,
         **kwargs,
     ):
+        bubble_size = _validate_bubble_size(bubble_size)
         # Carla and metrs simulators
         self.carla_client = carla_client
         self.metsr_client = metsr_client
@@ -510,12 +522,7 @@ class CosimSimulation(DrivingSimulation):
 
     def spawn_ego(self, obj: Object) -> None:
         """Acquire the ego bubble and create the ego in both simulators."""
-        obj.bubble = CircularRegion(
-            center=[obj.position.x, obj.position.y], radius=self.bubble_size
-        )
-
-        bubble_roads = bubble_utils.get_bubble_roads(self)
-        selection = self._select_bubble_roads(bubble_roads)
+        selection = self._refresh_bubble(obj)
         self.freeze_roads(selection.entering)
         self.metsr_client.tick()
 
@@ -614,7 +621,12 @@ class CosimSimulation(DrivingSimulation):
                 self._commit_retirement(obj)
 
     def _collect_tracked_vehicle_data(
-        self, *, before_step=False, force_all=False, observation_time_s=None
+        self,
+        *,
+        before_step=False,
+        force_all=False,
+        observation_time_s=None,
+        known_states=None,
     ):
         tracker = getattr(self, "_neighborhood_tracker", None)
         schedule = getattr(self, "_background_refresh", None)
@@ -650,9 +662,11 @@ class CosimSimulation(DrivingSimulation):
         else:
             objects = self.metsr_actors + self.carla_actors
             full = True
+        query_options = {"known_states": known_states} if known_states else {}
         data = bridge_utils.collect_metsr_vehicle_data(
             self.metsr_client,
             {obj: self.getMetsrPrivateVehId(obj) for obj in objects},
+            **query_options,
         )
         if not before_step and tracker is not None and schedule is not None:
             # A partial/failed batch never advances timestamps or the schedule.
@@ -765,6 +779,7 @@ class CosimSimulation(DrivingSimulation):
             actor.set_transform(
                 runtime_utils.boundary_vehicle_transform(self, state, obj, actor)
             )
+        return states
 
     def tick_metsr(self) -> None:
         """
@@ -784,31 +799,40 @@ class CosimSimulation(DrivingSimulation):
         self.metsr_state.active_bubble_roads = set(selection.native_road_ids)
         return selection
 
+    def _refresh_bubble(self, ego=None):
+        """Reuse static geometry while computing ownership changes from live state."""
+        self.bubble_size = _validate_bubble_size(self.bubble_size)
+        roads = bubble_utils.get_bubble_roads(self)
+        selection = self._select_bubble_roads(roads)
+        target = self.ego if ego is None else ego
+        target.bubble = bubble_utils.bubble_geometry(self, selection.roads)
+        return selection
+
     def step(self) -> None:
         """Update bubble ownership, advance both simulators, and publish state."""
         self.road_pop_density = {road: 0 for road in self.metsr_state.valid_roads}
-        bubble_roads = bubble_utils.get_bubble_roads(
-            self, CircularRegion(center=[self.ego.x, self.ego.y], radius=self.bubble_size)
-        )
-        selection = self._select_bubble_roads(bubble_roads)
-        bubble_roads = selection.roads
+        selection = self._refresh_bubble()
         # Acquire the new roads before advancing CARLA. Old roads remain owned
         # until after CARLA's current pose has been published and all resulting
         # handbacks and completions have been applied below.
         self.freeze_roads(selection.entering)
         # Remove obsolete obstacles before promotion/queue admission, and make
         # native exit occupancy visible before any CARLA physics/sensor tick.
-        self._synchronize_boundary_vehicles()
-        self._service_metsr_entering_queues()
-        intersections = bubble_utils.intersections_for_roads(
-            self.bubble_topology, bubble_roads
-        )
+        boundary_states = self._synchronize_boundary_vehicles()
+        if self._service_metsr_entering_queues():
+            # Admission mutates native pose and occupancy even without a tick.
+            boundary_states = None
         # Promote newly-controlled vehicles before CARLA advances, but defer
         # demotion until after CARLA's authoritative pose has been mirrored to
         # METS-R. This removes the stale-snapshot boundary heuristic.
         # METS-R has not advanced between promotion and CARLA publication, so
         # one batched snapshot can serve promotion and synchronization.
-        step_vehicle_data = self._collect_tracked_vehicle_data(before_step=True)
+        step_vehicle_data = self._collect_tracked_vehicle_data(
+            before_step=True, known_states=boundary_states
+        )
+        # Later queries cannot reuse this boundary batch. The assembled snapshot
+        # keeps the existing promotion/synchronization metadata path below.
+        del boundary_states
         self.update_bubble_objects(vehicle_data=step_vehicle_data)
 
         self._refresh_carla_destination_paths(step_vehicle_data)
@@ -838,14 +862,6 @@ class CosimSimulation(DrivingSimulation):
         runtime_utils.record_step_statistics(self)
 
         self.count += 1
-        # Update the Scenic region used by behaviors on the next step.
-        self.ego.bubble = CircularRegion(
-            center=[self.objects[0].x, self.objects[0].y], radius=self.bubble_size
-        )
-        for road in bubble_roads:
-            self.ego.bubble = self.ego.bubble.union(road)
-        for intersection in intersections:
-            self.ego.bubble = self.ego.bubble.union(intersection)
 
     def initiate_autopilot(self, obj: Object) -> bool:
         """
@@ -876,7 +892,7 @@ class CosimSimulation(DrivingSimulation):
         obj.autopilot_action = True
 
     def _service_metsr_entering_queues(self):
-        """Admit ready Scenic vehicles from controlled-road departure queues."""
+        """Admit queued Scenic vehicles; report whether native state was mutated."""
         bridge_utils.check_queue_admission_spawn_deadlines(
             self.metsr_state,
             self.count,
@@ -887,14 +903,14 @@ class CosimSimulation(DrivingSimulation):
             },
         )
         if not self.metsr_state.controlled_roads:
-            return
+            return False
         response = bridge_utils.require_metsr_response(
             self.metsr_client.query_cosim_entering_vehicle_queue(),
             "coSimEnteringVehicleQueue",
         )
         requests = bridge_utils.select_queue_admissions(self.metsr_state, response)
         if not requests:
-            return
+            return False
         response = self.metsr_client.enter_road_from_queue(
             requests=requests[0] if len(requests) == 1 else requests
         )
@@ -905,6 +921,7 @@ class CosimSimulation(DrivingSimulation):
                 "roadId": road_id,
                 "admittedAt": self.count,
             }
+        return True
 
     def _publish_carla_vehicle_updates(self, updates):
         """Publish each pose once, with a native target only for handback."""
