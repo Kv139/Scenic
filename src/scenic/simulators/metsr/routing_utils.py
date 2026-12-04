@@ -673,6 +673,7 @@ def choose_destination_route(simulation, obj, placement, attempts=100):
     """Sample a reachable destination using the mapped CARLA spawn points."""
     origin = placement["route_origin"]
     query_origin = placement["route_query_origin"]
+    valid_roads = {str(road) for road in simulation.metsr_state.valid_roads}
     for _ in range(attempts):
         destination_spawn = random.choice(simulation.spawn_points)
         waypoint = simulation.map.get_waypoint(destination_spawn.location)
@@ -693,7 +694,10 @@ def choose_destination_route(simulation, obj, placement, attempts=100):
         )["data"][0]
         if not isinstance(candidate, dict):
             continue
-        roads = [str(road) for road in candidate.get("roadIds", ())]
+        # Current servers include connectors in segmentIds; older servers
+        # return only roadIds. Scenic routes must contain physical roads.
+        segments = candidate.get("segmentIds", candidate.get("roadIds", ()))
+        roads = [str(segment) for segment in segments if str(segment) in valid_roads]
         if not roads or roads[0] != query_origin:
             continue
         if origin != query_origin:
