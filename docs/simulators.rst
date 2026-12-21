@@ -115,6 +115,112 @@ To start CARLA, run the command :command:`./CarlaUE4.sh` in your CARLA folder.
 Once CARLA is running, you can run dynamic Scenic scenarios following the instructions in :ref:`the dynamics tutorial <dynamics_running_examples>`.
 
 
+.. _gpudrive_simulator:
+
+GPUDrive
+--------
+
+`GPUDrive <https://github.com/Emerge-Lab/gpudrive>`_ is a fast, lightweight simulator for developing and evaluating driving agents.
+Our interface runs dynamic scenarios with cars and pedestrians, written using Scenic's :ref:`driving_domain`, on the maps that the domain supports.
+There is no rendering.
+
+GPUDrive has to be built from source, for Python 3.11 or newer.
+We've tested the following steps on Linux, with GPUDrive's commit ``aa48a43``; see its `README <https://github.com/Emerge-Lab/gpudrive#installation>`__ for other systems.
+
+1. Install the dependencies listed in GPUDrive's README, and `uv <https://docs.astral.sh/uv/>`_.
+   You can skip the CUDA Toolkit: it is only needed to run GPUDrive on a GPU, which our interface doesn't do.
+2. Build GPUDrive in a new virtual environment.
+   This downloads several gigabytes.
+
+   .. code-block:: console
+
+      git clone --recursive https://github.com/Emerge-Lab/gpudrive.git
+      cd gpudrive
+      uv sync --frozen
+      mkdir build
+      cd build
+      uv run --no-sync cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+      uv run --no-sync make -j8
+      cd ..
+
+3. Install Scenic from its repository in the same environment.
+   Repeat this if you run ``uv sync`` again, which removes Scenic.
+
+   .. code-block:: console
+
+      source .venv/bin/activate
+      uv pip install -e /PATH_TO_SCENIC_FOLDER
+
+You can check that GPUDrive was correctly installed by running :command:`python -c 'import madrona_gpudrive'`.
+Then run our example from the Scenic folder:
+
+.. code-block:: console
+
+    scenic examples/gpudrive/pedestrianCrossing.scenic --2d --simulate --count 1 --show-records
+
+It prints the speed of the ego car at each time step: the car brakes to a stop for a pedestrian, then drives on.
+
+The limits of GPUDrive are listed in the documentation of `scenic.simulators.gpudrive.model`.
+In addition:
+
+* The interface runs GPUDrive on the CPU, one scene at a time.
+* All objects must be created before the simulation starts.
+  This excludes objects created by sub-scenarios (e.g. :scenic:`do SubScenario()` in a :keyword:`compose` block), even at the first time step.
+* Collisions are only reported, through the properties of `GPUDriveActor`.
+  Use a requirement to reject simulations with collisions, as the example does.
+* The ``hitRoad`` property is true while a vehicle is across the outer edge of the road *and its shoulder*, which cars faster than about 33 m/s can cross unnoticed between two time steps.
+  To check that a car is on the lanes rather than on a shoulder, in a parking lane or off the road, use :scenic:`ego.position in road` instead.
+  This only tests the car's center, and lanes in both directions and intersections count as ``road``.
+* When running simulations from Python, reuse one `GPUDriveSimulator` for all of them.
+
+Reinforcement Learning
+^^^^^^^^^^^^^^^^^^^^^^
+
+A policy can drive the ego vehicle through ``ScenicGymEnv``, which turns a scenario into an environment with the API of `Gymnasium <https://gymnasium.farama.org/>`_.
+Each episode is a simulation of a new scene from the scenario.
+For an example with a hand-written policy, run:
+
+.. code-block:: console
+
+    python examples/gpudrive/policy.py
+
+It prints the reward of 3 episodes, and what the ego hit or reached in them.
+The script shows how to create the environment from the methods of `GPUDriveSimulation`, with the spaces that training libraries need:
+
+* **Actions** are the acceleration in m/s² and the angle of the front wheels in radians, positive to the left.
+  They replace the actions of the ego's behavior; with the action ``None``, the behavior drives.
+  All other objects keep their behaviors.
+* **Observations** (``get_obs``) are the same as those of GPUDrive's own environment, ``GPUDriveTorchEnv``: 2,984 numbers, most of them scaled to between -1 and 1.
+
+  * 6 for the ego: speed, length, width, its goal's position ahead and to the left, and whether it hit something.
+  * 6 for each of up to 63 other objects within 50 m: speed, position, direction, length and width.
+  * 13 for each of up to 200 pieces of road edges, lane dividers and lane centerlines: position, size, direction and type.
+    GPUDrive shows a piece if its *midpoint* is within 50 m, so the interface makes pieces at most 50 m long.
+    If there are more than 200, it shows those of the roads nearest to the objects' starting positions, wherever the objects are now.
+
+* **Rewards** (``get_reward``) are 1 for reaching the goal, which counts once, and -0.5 for each kind of collision in each time step (with the road edge, vehicles or pedestrians).
+  The weights are arguments of `GPUDriveSimulation.get_reward`.
+* **Goals** are set in the scenario, e.g. :scenic:`new Car with goal (100, 20)`.
+  A goal is reached within 2 m.
+  A car without one sees it at its own position.
+
+These methods also give the observation, reward and collisions of any other object, e.g. ``simulation.get_obs(simulation.objects[1])``.
+
+Some things to know before training a policy:
+
+* Scenarios decide when an episode ends, e.g. with :scenic:`terminate when ego.goalReached or ego.hitVehicle`.
+  If a requirement is violated instead, the episode is *truncated*, and ``info["rejected"]`` says why.
+* The last call to ``step`` only ends the episode: it repeats the observation, with a reward of 0.
+* ``ScenicGymEnv`` reports its time limit, ``max_steps``, as both truncated and terminated.
+  Training libraries such as Stable-Baselines3 therefore take it for a real ending, after which no more rewards could follow.
+* The ego's behavior still runs while a policy drives, though its actions have no effect.
+  It can end the simulation, or reject it through its preconditions and invariants, so it is simplest to give the ego none.
+* ``reset(seed=...)`` doesn't seed Scenic; call ``scenic.setSeed`` for repeatable scenes.
+* ``ScenicGymEnv`` keeps the result of every episode (about 80 kB for 200 steps with 2 objects), unless created with ``record_scenic_sim_results=False``.
+* Only ``batch_size=0``, i.e. one scene at a time, is supported.
+* Policies trained with GPUDrive's default settings have seen simplified roads and no pedestrians.
+
+
 Grand Theft Auto V
 ------------------
 

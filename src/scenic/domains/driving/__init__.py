@@ -14,6 +14,7 @@ following simulators:
 
     * MetaDrive, using the model :doc:`scenic.simulators.metadrive.model`
     * CARLA, using the model :doc:`scenic.simulators.carla.model`
+    * GPUDrive, using the model :doc:`scenic.simulators.gpudrive.model`
     * LGSVL, using the model :doc:`scenic.simulators.lgsvl.model`
     * the built-in Newtonian simulator, using the model
       :doc:`scenic.simulators.newtonian.driving_model`

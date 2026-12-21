@@ -6,11 +6,14 @@ yaw 0 along +x, angles in radians and positive to the left.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import enum
 import json
 from pathlib import Path
 import tempfile
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
+from gpudrive.datatypes.observation import LocalEgoState, PartnerObs
+from gpudrive.datatypes.roadgraph import LocalRoadGraphPoints
 import madrona_gpudrive
 import torch
 
@@ -25,33 +28,50 @@ MAX_AGENTS = madrona_gpudrive.kMaxAgentCount
 
 MAX_ID = 2**24  # GPUDrive reports ids as 32-bit floats
 
-AGENT_TYPES = ("vehicle", "pedestrian", "cyclist")
-LINE_TYPES = ("road_edge", "road_line", "lane")
-
 PATH_LENGTH = madrona_gpudrive.episodeLen
 
-# Where `expert_trajectory_tensor` has x, y, x velocity, y velocity and yaw for the
-# first step of an agent's path.
-PATH_START = torch.tensor([0, 1, 2 * PATH_LENGTH, 2 * PATH_LENGTH + 1, 4 * PATH_LENGTH])
+# As in GPUDrive's own environment, in meters
+OBSERVATION_RADIUS = 50
+GOAL_RADIUS = 2
+
+
+@enum.unique
+class AgentType(enum.Enum):
+    """Types of agents. The values are GPUDrive's names for them in scene files."""
+
+    VEHICLE = "vehicle"
+    PEDESTRIAN = "pedestrian"
+    CYCLIST = "cyclist"
+
+
+@enum.unique
+class RoadType(enum.Enum):
+    """Types of roads. The values are GPUDrive's names for them in scene files."""
+
+    ROAD_EDGE = "road_edge"
+    ROAD_LINE = "road_line"
+    LANE = "lane"
+    CROSSWALK = "crosswalk"
 
 
 @dataclass
 class AgentSpec:
     id: int
-    type: str  # one of AGENT_TYPES
+    type: AgentType
     position: tuple[float, float]
     yaw: float
     velocity: tuple[float, float]
     length: float
     width: float
     height: float
+    goal: Optional[tuple[float, float]] = None
 
 
 @dataclass
 class RoadSpec:
-    """A polyline (one of LINE_TYPES), or a "crosswalk" given by its 4 corners."""
+    """A polyline, or a crosswalk given by its 4 corners."""
 
-    type: str
+    type: RoadType
     points: Sequence[tuple[float, float]]
 
 
@@ -76,6 +96,7 @@ class State(NamedTuple):
     hit_road: torch.Tensor  # road edges only, and only by vehicles
     hit_vehicle: torch.Tensor
     hit_other: torch.Tensor  # pedestrians and cyclists
+    reached_goal: torch.Tensor  # in this step or an earlier one
 
 
 class GPUDriveWorlds:
@@ -117,6 +138,7 @@ class GPUDriveWorlds:
 
         # GPUDrive's positions are relative to a center that it chooses for each world.
         centers = self._sim.world_means_tensor().to_torch()
+        # 64-bit: adding them in 32 bits would round by up to 0.0005 m at 10 km.
         self._centers = centers[:, None, :2].double()
 
         # Find the agents by id, as GPUDrive may reorder them. Its unused rows have id
@@ -133,9 +155,13 @@ class GPUDriveWorlds:
         self._valid = torch.arange(size) < counts[:, None]
 
         self._velocity = torch.zeros(len(scenes), size, 2, dtype=torch.double)
+        self._goals = torch.full_like(self._velocity, torch.nan)  # NaN without a goal
         for world, scene in enumerate(scenes):
             for i, agent in enumerate(scene.agents):
                 self._velocity[world, i] = torch.tensor(agent.velocity)
+                if agent.goal is not None:
+                    self._goals[world, i] = torch.tensor(agent.goal)
+        self._reachedGoal = torch.zeros_like(self._valid)
         self._control = torch.zeros(len(scenes), size, 2, dtype=torch.double)
         self._overridden = torch.zeros_like(self._valid)
         self._target = torch.zeros(len(scenes), size, 5, dtype=torch.double)
@@ -167,7 +193,7 @@ class GPUDriveWorlds:
         self._overridden = self._overridden | mask
 
     def step(self):
-        """Advance all worlds by `TIMESTEP`."""
+        """Advance all worlds by ``TIMESTEP``."""
         # GPUDrive forgets the sign of the speed, so braking past 0 would speed up.
         speed = self._speeds[self._worlds, self._rows].double()
         acceleration = torch.maximum(self._control[..., 0], -speed / TIMESTEP)
@@ -180,7 +206,10 @@ class GPUDriveWorlds:
         self._stepsRemaining[:] = PATH_LENGTH
         target = self._target.clone()
         target[..., :2] -= self._centers
-        self._paths[self._worlds[..., None], self._rows[..., None], PATH_START] = (
+        # Where the first step of a path has x, y, x velocity, y velocity and yaw
+        n = PATH_LENGTH
+        start = torch.tensor([0, 1, 2 * n, 2 * n + 1, 4 * n])
+        self._paths[self._worlds[..., None], self._rows[..., None], start] = (
             target.float()
         )
 
@@ -195,6 +224,8 @@ class GPUDriveWorlds:
             speed[..., None] * torch.stack((yaw.cos(), yaw.sin()), dim=-1),
         )
         self._overridden = torch.zeros_like(self._valid)
+        distances = (self.state().position - self._goals).norm(dim=-1)
+        self._reachedGoal = self._reachedGoal | (distances < GOAL_RADIUS)
 
     def state(self):
         """Read the current `State`."""
@@ -209,7 +240,50 @@ class GPUDriveWorlds:
             hit_road=hits[..., 0],
             hit_vehicle=hits[..., 1],
             hit_other=hits[..., 2],
+            reached_goal=self._reachedGoal.clone(),
         )
+
+    def observations(self):
+        """What each agent observes, as a vector with the format of GPUDriveTorchEnv.
+
+        Agents without a goal see it at their own position.
+        """
+        rows = (self._worlds.expand_as(self._rows).flatten(), self._rows.flatten())
+        # These make copies.
+        ego = LocalEgoState.from_tensor(
+            self._sim.self_observation_tensor(), device="cpu", mask=rows
+        )
+        partners = PartnerObs.from_tensor(
+            self._sim.partner_observations_tensor(), device="cpu", mask=rows
+        )
+        roads = LocalRoadGraphPoints.from_tensor(
+            self._sim.agent_roadmap_tensor(), device="cpu", mask=rows
+        )
+        hasGoal = ~self._goals[..., 0].isnan().flatten()
+        ego.rel_goal_x *= hasGoal
+        ego.rel_goal_y *= hasGoal
+        roads.one_hot_encode_road_point_types()
+        for part in (ego, partners, roads):
+            part.normalize()
+        values = torch.cat(
+            (
+                torch.stack(
+                    (
+                        ego.speed,
+                        ego.vehicle_length,
+                        ego.vehicle_width,
+                        ego.rel_goal_x,
+                        ego.rel_goal_y,
+                        ego.is_collided,
+                    ),
+                    dim=-1,
+                ),
+                partners.data.flatten(start_dim=1),
+                torch.cat((roads.data, roads.type), dim=-1).flatten(start_dim=1),
+            ),
+            dim=-1,
+        )
+        return values.view(*self._valid.shape, -1) * self._valid[..., None]
 
     def _perAgent(self, values, *shape, dtype=torch.double):
         values = torch.as_tensor(values, dtype=dtype)
@@ -235,23 +309,19 @@ def _check(scene, name):
     for agent in scene.agents:
         if not 0 <= agent.id <= MAX_ID:
             raise ValueError(f"{name}: agent id {agent.id} is not in 0 to {MAX_ID}")
-        if agent.type not in AGENT_TYPES:
-            raise ValueError(f"{name}: unsupported agent type {agent.type!r}")
 
     limit(len(scene.roads), MAX_ROADS, "roads")
     segments = 0
     for i, road in enumerate(scene.roads):
-        if road.type in LINE_TYPES:
-            if len(road.points) < 2:
-                raise ValueError(f"{name}: road {i} has fewer than 2 points")
-            limit(len(road.points), MAX_ROAD_POINTS, f"points in road {i}")
-            segments += len(road.points) - 1
-        elif road.type == "crosswalk":
+        if road.type is RoadType.CROSSWALK:
             if len(road.points) != 4:
                 raise ValueError(f"{name}: road {i}, a crosswalk, needs 4 points")
             segments += 1
         else:
-            raise ValueError(f"{name}: unsupported road type {road.type!r}")
+            if len(road.points) < 2:
+                raise ValueError(f"{name}: road {i} has fewer than 2 points")
+            limit(len(road.points), MAX_ROAD_POINTS, f"points in road {i}")
+            segments += len(road.points) - 1
     limit(segments, MAX_ROAD_SEGMENTS, "road segments")
 
 
@@ -268,7 +338,7 @@ def _toGPUDrive(scene):
         "objects": [
             {
                 "id": agent.id,
-                "type": agent.type,
+                "type": agent.type.value,
                 "length": float(agent.length),
                 "width": float(agent.width),
                 "height": float(agent.height),
@@ -276,12 +346,16 @@ def _toGPUDrive(scene):
                 "heading": [float(agent.yaw)] * PATH_LENGTH,
                 "velocity": [vector(agent.velocity)] * PATH_LENGTH,
                 "valid": [True] * PATH_LENGTH,
-                "goalPosition": vector(agent.position),
+                "goalPosition": vector(agent.goal or agent.position),
             }
             for agent in scene.agents
         ],
         "roads": [
-            {"id": i, "type": road.type, "geometry": [vector(p) for p in road.points]}
+            {
+                "id": i,
+                "type": road.type.value,
+                "geometry": [vector(p) for p in road.points],
+            }
             for i, road in enumerate(scene.roads)
         ],
         "metadata": {
@@ -295,7 +369,7 @@ def _toGPUDrive(scene):
 def _makeSimulator(files):
     rewards = madrona_gpudrive.RewardParams()
     rewards.rewardType = madrona_gpudrive.RewardType.DistanceBased
-    rewards.distanceToGoalThreshold = 0.0  # agents never reach their goal and vanish
+    rewards.distanceToGoalThreshold = 0.0  # GPUDrive removes agents at their goal
     rewards.distanceToExpertThreshold = 0.0
 
     params = madrona_gpudrive.Parameters()
@@ -305,8 +379,10 @@ def _makeSimulator(files):
     params.isStaticAgentControlled = True  # also move agents that start at their goal
     params.maxNumControlledAgents = MAX_AGENTS
     params.polylineReductionThreshold = 0.0  # keep all road points
-    params.observationRadius = 0.0
-    params.disableClassicalObs = True  # observations for policies, unused here
+    params.observationRadius = OBSERVATION_RADIUS
+    params.roadObservationAlgorithm = (
+        madrona_gpudrive.FindRoadObservationsWith.AllEntitiesWithRadiusFiltering
+    )
     return madrona_gpudrive.SimManager(
         exec_mode=madrona_gpudrive.madrona.ExecMode.CPU,
         gpu_id=0,

@@ -54,6 +54,7 @@ veneer.activate(
 with warnings.catch_warnings():
     warnings.simplefilter("ignore", SimulatorInterfaceWarning)
     import scenic.simulators.carla.model
+    import scenic.simulators.gpudrive.model
     import scenic.simulators.lgsvl.model
     import scenic.simulators.metadrive.model
 veneer.deactivate()
@@ -108,7 +109,14 @@ add_module_names = False
 autosummary_generate = True
 autodoc_inherit_docstrings = False
 autodoc_member_order = "bysource"
-autodoc_mock_imports = ["carla", "lgsvl", "metadrive"]
+autodoc_mock_imports = [
+    "carla",
+    "gpudrive",
+    "lgsvl",
+    "madrona_gpudrive",
+    "metadrive",
+    "torch",
+]
 autodoc_typehints = "description"
 autodoc_type_aliases = {
     "Vectorlike": "`scenic.domains.driving.roads.Vectorlike`",

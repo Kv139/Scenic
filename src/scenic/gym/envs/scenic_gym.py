@@ -1,8 +1,13 @@
+from scenic.core.distributions import RejectionException
+from scenic.core.dynamics import GuardViolation, RejectSimulationException
 from scenic.core.simulators import Simulator, Simulation
 from scenic.core.scenarios import Scenario
 import gymnasium as gym
 from gymnasium import spaces
 from typing import Callable
+
+# How many scenes in a row may be rejected at their start before `reset` gives up
+MAX_REJECTIONS = 1000
 
 #TODO make ResetException
 class ResetException(Exception):
@@ -52,6 +57,7 @@ class ScenicGymEnv(gym.Env):
         self.batch_size = batch_size
 
     def _make_run_loop(self):
+        rejections = 0
         while True:
             try:
                 if self.batch_size == 0:
@@ -60,6 +66,7 @@ class ScenicGymEnv(gym.Env):
                     scene, _ = self.scenario.generateBatch(self.batch_size)
 
                 with self.simulator.simulateStepped(scene, maxSteps=self.max_steps) as simulation:
+                    rejections = 0
                     steps_taken = 0
                     # this first block before the while loop is for the first reset call
                     done = lambda: not (simulation.result is None)
@@ -72,7 +79,17 @@ class ScenicGymEnv(gym.Env):
                     while not done():
                         # Probably good that we advance first before any action is set.
                         # this is consistent with how reset works
-                        simulation.advance()
+                        try:
+                            simulation.advance()
+                        except (RejectSimulationException, RejectionException, GuardViolation) as e:
+                            # the scenario didn't end by itself, so this is a truncation
+                            self.feedback_result = None
+                            observation = self.get_obs(simulation)
+                            info = dict(self.get_info(simulation) or {}, rejected=str(e))
+                            reward = self.get_reward(simulation)
+                            simulation.cleanup()
+                            yield observation, reward, False, True, info
+                            break
                         steps_taken += 1
                         observation = self.get_obs(simulation)
                         info = self.get_info(simulation)
@@ -91,6 +108,11 @@ class ScenicGymEnv(gym.Env):
    
             except ResetException:
                 continue
+            except (RejectSimulationException, GuardViolation):
+                # rejected before the first step, so try another scene
+                rejections += 1
+                if rejections == MAX_REJECTIONS:
+                    raise
 
     def reset(self, seed=None, options=None): # TODO will setting seed here conflict with VerifAI's setting of seed?
         # only setting enviornment seed, not torch seed?

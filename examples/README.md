@@ -5,6 +5,7 @@ This directory contains various examples using Scenic, some in conjunction with 
 Examples Overview:
 * `carla`: Examples for the Carla simulator
 * `driving`: Examples for the Scenic driving domain
+* `gpudrive`: Examples for the GPUDrive simulator
 * `gta`: Examples for the GTA interface
 * `lgsvl`: Examples for the LGSVL simulator
 * `visualizer`: Examples for the built in Scenic visualizer

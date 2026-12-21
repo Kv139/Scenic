@@ -1,3 +1,4 @@
+import json
 import math
 import tempfile
 
@@ -18,19 +19,33 @@ from scenic.simulators.gpudrive.worlds import (
     MAX_ROADS,
     TIMESTEP,
     AgentSpec,
+    AgentType,
     GPUDriveWorlds,
     RoadSpec,
+    RoadType,
     SceneSpec,
 )
 
 
-def car(id, x, y, yaw=0.0, speed=0.0, type="vehicle", length=4.5, width=2.0):
+def car(
+    id,
+    x,
+    y,
+    yaw=0.0,
+    speed=0.0,
+    type=AgentType.VEHICLE,
+    length=4.5,
+    width=2.0,
+    goal=None,
+):
     velocity = (speed * math.cos(yaw), speed * math.sin(yaw))
-    return AgentSpec(id, type, (x, y), yaw, velocity, length, width, 1.5)
+    return AgentSpec(id, type, (x, y), yaw, velocity, length, width, 1.5, goal)
 
 
 def edge(y, points=2):
-    return RoadSpec("road_edge", [(1000 * i / (points - 1), y) for i in range(points)])
+    return RoadSpec(
+        RoadType.ROAD_EDGE, [(1000 * i / (points - 1), y) for i in range(points)]
+    )
 
 
 def twoScenes():
@@ -39,9 +54,11 @@ def twoScenes():
         [
             car(7, 210.5, -95.25, yaw=0.3, speed=5),
             car(3, 180, -60, yaw=-2.5, speed=1),
-            car(12, 150, -120, yaw=1.5, type="pedestrian", length=0.75, width=0.75),
+            car(
+                12, 150, -120, yaw=1.5, type=AgentType.PEDESTRIAN, length=0.75, width=0.75
+            ),
         ],
-        [edge(-300), RoadSpec("lane", [(0, 0), (50, 5), (100, 0)])],
+        [edge(-300), RoadSpec(RoadType.LANE, [(0, 0), (50, 5), (100, 0)])],
     )
     second = SceneSpec([car(3, -20, 40, speed=10), car(1, -20, 60)], [edge(300)])
     return [first, second]
@@ -111,8 +128,9 @@ def test_agents_reordered_by_gpudrive(monkeypatch):
     acceleration[1, 1] = 3
     worlds.control(acceleration, zeros())
     worlds.step()
-    expected = [[5.2, 1, 0], [10, 0.3, 0]]
-    assert torch.allclose(worlds.state().speed, torch.tensor(expected).double())
+    expected = torch.tensor([[5.2, 1, 0], [10, 0.3, 0]])
+    assert torch.allclose(worlds.state().speed, expected.double())
+    assert torch.allclose(worlds.observations()[..., 0], expected / 100)
 
 
 def test_long_run():
@@ -265,7 +283,7 @@ def test_loading_new_scenes():
 
 
 def test_collisions():
-    cars = [car(1, 0, 0), car(2, 20, 0), car(3, 40, 0, type="pedestrian")]
+    cars = [car(1, 0, 0), car(2, 20, 0), car(3, 40, 0, type=AgentType.PEDESTRIAN)]
     worlds = load([SceneSpec(cars, [edge(50)]), SceneSpec(cars, [edge(60)])])
 
     def hits(x, y):
@@ -287,10 +305,100 @@ def test_collisions():
     assert hits(0, 0) == [none, none, none]
 
 
+def test_observations_as_in_gpudrive(tmp_path):
+    """They equal those of GPUDrive's own environment for the same scene files."""
+    from gpudrive.env.config import EnvConfig
+    from gpudrive.env.dataset import SceneDataLoader
+    from gpudrive.env.env_torch import GPUDriveTorchEnv
+
+    # More road segments than fit in an observation, which keeps the first ones.
+    roads = [
+        edge(-8, 150),
+        RoadSpec(RoadType.ROAD_LINE, [(0.3 * i, math.sin(i)) for i in range(150)]),
+        RoadSpec(RoadType.LANE, [(0.4 * i, 4) for i in range(100)]),
+        RoadSpec(RoadType.CROSSWALK, [(20, -8), (24, -8), (24, 8), (20, 8)]),
+    ]
+    agents = [
+        car(7, 0, 0, yaw=0.1, speed=8, goal=(90, 5)),
+        car(3, 12, 0, yaw=0.2, speed=1, length=6, goal=(90, -30)),
+        car(12, 22, 6, yaw=-1.5, speed=1, type=AgentType.PEDESTRIAN, goal=(22, -40)),
+        car(5, 70, 3, yaw=3, speed=5, width=2.5, goal=(-80, 0)),
+    ]
+    scenes = [SceneSpec(agents, roads[::-1]), SceneSpec(agents[:0:-1], roads)]
+    for world, scene in enumerate(scenes):
+        contents = json.dumps(worlds_module._toGPUDrive(scene))
+        (tmp_path / f"tfrecord-{world}.json").write_text(contents)
+    environment = GPUDriveTorchEnv(
+        EnvConfig(  # what the interface has in common with it is left at the default
+            polyline_reduction_threshold=0,
+            remove_non_vehicles=False,
+            collision_behavior="ignore",
+        ),
+        SceneDataLoader(str(tmp_path), batch_size=2, dataset_size=2),
+        max_cont_agents=MAX_AGENTS,
+        device="cpu",
+        action_type="continuous",
+    )
+    agentMask = environment.cont_agent_mask
+    expected = environment.reset(agentMask)
+
+    worlds = load(scenes)
+    valid = worlds.state().valid
+    collided = []
+    for step in range(30):
+        observations = worlds.observations()
+        assert observations.shape == (2, 4, 2984)
+        assert torch.equal(observations[valid], expected)
+        assert not observations[~valid].any()
+        assert len(expected.unique(dim=0)) == 7  # they all differ
+        collided.append(observations[0, 0, 5].item())
+
+        actions = torch.zeros(2, MAX_AGENTS, 3)
+        actions[0, :4, 0] = torch.tensor([1.0, 0.5, 0, 2])
+        actions[1, :3, 1] = torch.tensor([0.3, -0.1, 0.2])
+        worlds.control(actions[:, :4, 0], actions[:, :4, 1])
+        worlds.step()
+        assert torch.equal(observations[valid], expected)  # not a view
+        environment.step_dynamics(actions)
+        expected = environment.get_obs(agentMask)
+    assert set(collided) == {0, 1}
+
+
+def test_goals():
+    def scenes(goal):
+        # The first car gets within 2 m of its goal in the 4th step, then leaves again.
+        cars = [car(1, 0, 0, speed=10, goal=(5.5, 0)), car(2, 0, 9, speed=10, goal=goal)]
+        return [SceneSpec(cars), SceneSpec([car(1, 50, 0, yaw=math.pi / 2, speed=10)])]
+
+    worlds = load(scenes(None))
+    withGoal = load(scenes((-30, 59)))
+    for step in range(12):
+        reached = [[step >= 4, False], [False, False]]
+        assert worlds.state().reached_goal.tolist() == reached
+        observations = worlds.observations()
+        # GPUDrive divides distances by 1000.
+        assert observations[0, 0, 3].item() == pytest.approx(
+            0.0055 - step / 1000, abs=1e-6
+        )
+        assert not observations[0, 1, 3:5].any()
+        assert not observations[1, 0, 3:5].any()
+        # Nothing else depends on the goal.
+        other = withGoal.observations()
+        assert other[0, 1, 3:5].tolist() == pytest.approx(
+            [-0.03 - step / 1000, 0.05], abs=1e-6
+        )
+        other[0, 1, 3:5] = 0
+        assert torch.equal(observations, other)
+        worlds.step()
+        withGoal.step()
+    worlds.load(scenes(None))
+    assert not worlds.state().reached_goal.any()
+
+
 def test_largest_scenes():
     agents = [car(i, 10 * i, 0) for i in range(MAX_AGENTS)]
     lines = [edge(10 + i) for i in range(MAX_ROADS - 1)]
-    crosswalk = RoadSpec("crosswalk", [(0, 0), (4, 0), (4, 2), (0, 2)])
+    crosswalk = RoadSpec(RoadType.CROSSWALK, [(0, 0), (4, 0), (4, 2), (0, 2)])
     full = [edge(10 + i, MAX_ROAD_POINTS) for i in range(5)]
     rest = edge(20, MAX_ROAD_SEGMENTS - 5 * (MAX_ROAD_POINTS - 1) + 1)
     worlds = load([SceneSpec(agents, [*lines, crosswalk]), SceneSpec(agents, full)])
@@ -315,14 +423,15 @@ ONE_CAR = [car(1, 0, 0)]
         (SceneSpec([car(1, 0, 0), car(1, 9, 0)]), "same id"),
         (SceneSpec([car(-1, 0, 0)]), "agent id -1"),
         (SceneSpec([car(2**24 + 1, 0, 0)]), "agent id 16777217"),
-        (SceneSpec([car(1, 0, 0, type="bus")]), "agent type 'bus'"),
         (SceneSpec([car(1, math.nan, 0)]), "JSON"),
         (SceneSpec(ONE_CAR, [edge(9)] * (MAX_ROADS + 1)), "957 roads"),
         (SceneSpec(ONE_CAR, [edge(9, MAX_ROAD_POINTS + 1)]), "1747 points in road 0"),
         (SceneSpec(ONE_CAR, [edge(9, 1001)] * 11), "11000 road segments"),
-        (SceneSpec(ONE_CAR, [RoadSpec("lane", [(0, 0)])]), "fewer than 2 points"),
-        (SceneSpec(ONE_CAR, [RoadSpec("crosswalk", [(0, 0)] * 5)]), "needs 4 points"),
-        (SceneSpec(ONE_CAR, [RoadSpec("river", [(0, 0)] * 2)]), "road type 'river'"),
+        (SceneSpec(ONE_CAR, [RoadSpec(RoadType.LANE, [(0, 0)])]), "fewer than 2 points"),
+        (
+            SceneSpec(ONE_CAR, [RoadSpec(RoadType.CROSSWALK, [(0, 0)] * 5)]),
+            "needs 4 points",
+        ),
     ),
 )
 def test_invalid_scenes(scene, message):
