@@ -15,6 +15,13 @@ It also features a new parser enabling clearer error messages, greater language 
 
 See :ref:`porting to Scenic 3` for tools to help migrate existing 2D scenarios.
 
+Unreleased
+------------
+
+Minor new features:
+
+	* Simulator interfaces can set `Simulation.providesOrientation` to report object orientations directly instead of as Euler angles, which is faster (the angles are then derived only if used).
+
 Scenic 3.1.0
 ------------
 
