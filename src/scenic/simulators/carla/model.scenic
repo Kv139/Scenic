@@ -191,6 +191,10 @@ class Car(Vehicle):
 class NPCCar(Car):  # no distinction between these in CARLA
     pass
 
+class RLCar(Car):
+    """A car driven by the actions passed to `ScenicGymEnv.step` (see `RLBehavior`)."""
+    behavior: RLBehavior()
+
 class Bicycle(Vehicle):
     width: 1
     length: 2

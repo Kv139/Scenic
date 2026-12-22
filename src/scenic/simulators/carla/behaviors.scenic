@@ -11,6 +11,31 @@ behavior AutopilotBehavior(enabled = True, **kwargs):
     """Behavior causing a vehicle to use CARLA's built-in autopilot."""
     take SetAutopilotAction(enabled=enabled, **kwargs)
 
+behavior RLBehavior():
+    """Behavior taking the actions passed to `ScenicGymEnv.step`.
+
+    An action is ``[throttle, steer, brake]``. With several cars running this behavior,
+    the actions are a dict keyed by each car's ``name``, which it must then have. A car
+    without an action brakes fully.
+    """
+    while True:
+        action = simulation().actions
+        if isinstance(action, dict):
+            if not hasattr(self, "name"):
+                raise RuntimeError("with a dict of actions, each RL car needs a name")
+            action = action.get(self.name)
+        elif action is not None:
+            rlCars = [agent for agent in simulation().agents if isinstance(agent.behavior, RLBehavior)]
+            if len(rlCars) > 1:
+                raise RuntimeError(
+                    "with several RL cars, actions must be a dict keyed by their names"
+                )
+        if action is None:
+            take SetThrottleAction(0), SetSteerAction(0), SetBrakeAction(1)
+        else:
+            throttle, steer, brake = action
+            take SetThrottleAction(float(throttle)), SetSteerAction(float(steer)), SetBrakeAction(float(brake))
+
 behavior WalkForwardBehavior(speed=0.5):
     take SetWalkingDirectionAction(self.heading), SetWalkingSpeedAction(speed)
 

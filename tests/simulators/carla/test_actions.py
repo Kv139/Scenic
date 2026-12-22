@@ -56,9 +56,9 @@ def getCarlaSimulator(getAssetPath):
 
     base = getAssetPath("maps/CARLA")
 
-    def _getCarlaSimulator(town):
+    def _getCarlaSimulator(town, **kwargs):
         path = os.path.join(base, f"{town}.xodr")
-        simulator = CarlaSimulator(map_path=path, carla_map=town, timeout=180)
+        simulator = CarlaSimulator(map_path=path, carla_map=town, timeout=180, **kwargs)
         return simulator, town, path
 
     yield _getCarlaSimulator

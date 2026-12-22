@@ -44,10 +44,13 @@ class CarlaSimulator(DrivingSimulator):
         self.client = carla.Client(address, port)
         self.client.set_timeout(timeout)  # limits networking operations (seconds)
         if carla_map is not None:
-            try:
-                self.world = self.client.load_world(carla_map)
-            except Exception as e:
-                raise RuntimeError(f"CARLA could not load world '{carla_map}'") from e
+            self.world = self.client.get_world()
+            # Loading takes seconds, so skip it if the map is already loaded
+            if self.world.get_map().name.split("/")[-1] != carla_map:
+                try:
+                    self.world = self.client.load_world(carla_map)
+                except Exception as e:
+                    raise RuntimeError(f"CARLA could not load world '{carla_map}'") from e
         else:
             if str(map_path).endswith(".xodr"):
                 with open(map_path) as odr_file:
@@ -114,6 +117,7 @@ class CarlaSimulation(DrivingSimulation):
         self.record = record
         self.scenario_number = scenario_number
         self.cameraManager = None
+        self.actions = None  # set by ScenicGymEnv, read by RLBehavior
 
         super().__init__(scene, **kwargs)
 
