@@ -44,12 +44,9 @@ def roadsFromNetwork(network):
     return roads
 
 
-def nearestRoads(roads, positions):
-    """Select the roads nearest to any of the positions, as many as GPUDrive allows.
-
-    Warns if that isn't all of them.
-    """
-    shapes = [
+def roadShapes(roads):
+    """The geometries of a list of `RoadSpec`, for `nearestRoads`."""
+    return [
         (
             shapely.Polygon(road.points)
             if road.type is RoadType.CROSSWALK
@@ -57,6 +54,14 @@ def nearestRoads(roads, positions):
         )
         for road in roads
     ]
+
+
+def nearestRoads(roads, shapes, positions):
+    """Select the roads nearest to any of the positions, as many as GPUDrive allows.
+
+    The shapes are those of the roads, from `roadShapes`. Warns if that isn't all of
+    them.
+    """
     distances = shapely.distance(shapes, shapely.MultiPoint(positions))
     selected = []
     segments = 0

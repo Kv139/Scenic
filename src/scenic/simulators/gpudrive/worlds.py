@@ -7,6 +7,7 @@ yaw 0 along +x, angles in radians and positive to the left.
 from collections.abc import Sequence
 from dataclasses import dataclass
 import enum
+from functools import cached_property
 import json
 from pathlib import Path
 import tempfile
@@ -69,10 +70,18 @@ class AgentSpec:
 
 @dataclass
 class RoadSpec:
-    """A polyline, or a crosswalk given by its 4 corners."""
+    """A polyline, or a crosswalk given by its 4 corners.
+
+    Don't change it once loaded: its part of the scene files is kept.
+    """
 
     type: RoadType
     points: Sequence[tuple[float, float]]
+
+    @cached_property
+    def _json(self):
+        """Its part of a GPUDrive scene file, without the id."""
+        return json.dumps(_roadToGPUDrive(self), allow_nan=False)
 
 
 @dataclass
@@ -119,7 +128,7 @@ class GPUDriveWorlds:
             files = []
             for world, scene in enumerate(scenes):
                 file = Path(folder, f"{world}.json")
-                file.write_text(json.dumps(_toGPUDrive(scene), allow_nan=False))
+                file.write_text(_sceneFile(scene))
                 files.append(str(file))
             if self._sim is not None and len(files) == len(self._valid):
                 self._sim.set_maps(files)
@@ -327,11 +336,6 @@ def _check(scene, name):
 
 def _toGPUDrive(scene):
     """Convert a `SceneSpec` to the contents of a GPUDrive scene file."""
-
-    def vector(v):
-        x, y = v
-        return {"x": float(x), "y": float(y)}
-
     return {
         "name": "",
         "scenario_id": "",
@@ -342,21 +346,16 @@ def _toGPUDrive(scene):
                 "length": float(agent.length),
                 "width": float(agent.width),
                 "height": float(agent.height),
-                "position": [vector(agent.position)] * PATH_LENGTH,
+                "position": [_vector(agent.position)] * PATH_LENGTH,
                 "heading": [float(agent.yaw)] * PATH_LENGTH,
-                "velocity": [vector(agent.velocity)] * PATH_LENGTH,
+                "velocity": [_vector(agent.velocity)] * PATH_LENGTH,
                 "valid": [True] * PATH_LENGTH,
-                "goalPosition": vector(agent.goal or agent.position),
+                "goalPosition": _vector(agent.goal or agent.position),
             }
             for agent in scene.agents
         ],
         "roads": [
-            {
-                "id": i,
-                "type": road.type.value,
-                "geometry": [vector(p) for p in road.points],
-            }
-            for i, road in enumerate(scene.roads)
+            {"id": i, **_roadToGPUDrive(road)} for i, road in enumerate(scene.roads)
         ],
         "metadata": {
             "sdc_track_index": 0,
@@ -364,6 +363,32 @@ def _toGPUDrive(scene):
             "objects_of_interest": [],
         },
     }
+
+
+def _sceneFile(scene):
+    """``json.dumps(_toGPUDrive(scene))``, from each road's kept part."""
+    roads = ", ".join(
+        f'{{"id": {i}, {road._json[1:]}' for i, road in enumerate(scene.roads)
+    )
+    parts = [
+        f'"{key}": '
+        + (f"[{roads}]" if key == "roads" else json.dumps(value, allow_nan=False))
+        for key, value in _toGPUDrive(SceneSpec(scene.agents)).items()
+    ]
+    return "{" + ", ".join(parts) + "}"
+
+
+def _roadToGPUDrive(road):
+    """Convert a `RoadSpec` to its part of a GPUDrive scene file, without the id."""
+    return {
+        "type": road.type.value,
+        "geometry": [_vector(p) for p in road.points],
+    }
+
+
+def _vector(v):
+    x, y = v
+    return {"x": float(x), "y": float(y)}
 
 
 def _makeSimulator(files):

@@ -1,3 +1,4 @@
+import json
 import math
 from pathlib import Path
 import random
@@ -19,7 +20,7 @@ from scenic.core.errors import InvalidScenarioError
 from scenic.core.simulators import SimulationCreationError
 from scenic.domains.driving.roads import Network
 from scenic.gym.envs.scenic_gym import ScenicGymEnv
-from scenic.simulators.gpudrive import GPUDriveSimulator
+from scenic.simulators.gpudrive import GPUDriveSimulator, worlds as worlds_module
 from scenic.simulators.gpudrive.roads import nearestRoads
 from scenic.simulators.gpudrive.simulator import GPUDriveSimulation
 from scenic.simulators.gpudrive.worlds import GPUDriveWorlds, SceneSpec
@@ -30,6 +31,9 @@ from tests.utils import compileScenic, sampleScene
 # On a straight road in Town01 which leads north.
 CAR = "new Car at (392, -200), facing 0"
 PEDESTRIAN = "new Pedestrian at (392, -170), facing 0, with regionContainedIn None"
+# Turns left past west, where GPUDrive's yaw jumps from pi to -pi.
+PAST_HALF_TURN = """new Car at (392, -200), facing 85 deg, with regionContainedIn None,
+    with speed 5, with behavior Keep(SetSteerAction(-0.5))"""
 
 BEHAVIORS = """
 behavior Do(*actions):
@@ -160,8 +164,7 @@ def test_angular_speed_past_half_turn(simulate):
     """GPUDrive's yaw jumps from pi to -pi in the west."""
     simulation = simulate(
         f"""
-ego = new Car at (392, -200), facing 85 deg, with regionContainedIn None, with speed 5,
-    with behavior Keep(SetSteerAction(-0.5))
+ego = {PAST_HALF_TURN}
 record ego.heading as Heading
 record ego.angularVelocity.z as Rate
 """
@@ -170,6 +173,23 @@ record ego.angularVelocity.z as Rate
     assert headings[0] < math.pi / 2 < headings[-1]
     rate = 5 * math.sin(math.pi / 4) / 4.5
     assert record(simulation, "Rate")[1:] == pytest.approx([rate] * 10, abs=1e-4)
+
+
+def test_orientation_past_half_turn(simulator, sample):
+    """The simulation provides the orientation, and Scenic's angles follow from it."""
+    assert GPUDriveSimulation.providesOrientation
+    scene = sample(f"ego = {PAST_HALF_TURN}")
+    yaws = []
+    with simulator.simulateStepped(scene, maxSteps=10) as simulation:
+        while not simulation.result:
+            ego = simulation.objects[0]
+            yaws.append(simulator.worlds.state().yaw[0, 0].item())
+            turn = ego.heading + math.pi / 2 - yaws[-1]
+            assert math.remainder(turn, math.tau) == pytest.approx(0, abs=1e-5)
+            angles = ego.parentOrientation.globalToLocalAngles(ego.heading, 0, 0)
+            assert (ego.yaw, ego.pitch, ego.roll) == pytest.approx(angles, abs=1e-9)
+            simulation.advance()
+    assert yaws[0] > 0 > yaws[-1]
 
 
 def test_lane_following_as_in_newtonian(getAssetPath, sample):
@@ -341,6 +361,29 @@ def test_several_simulations(simulator, sample):
     assert simulator.worlds._sim is gpudrive
 
 
+def test_roads_prepared_once(simulator, compileScenario, monkeypatch):
+    """Scene files are as if each scene's roads were selected and converted anew."""
+    files = []
+    write = Path.write_text
+    monkeypatch.setattr(
+        Path, "write_text", lambda path, text: files.append(text) or write(path, text)
+    )
+    scenario = compileScenario("ego = new Car\nnew Car")
+    for _ in range(5):
+        scene = sampleScene(scenario, maxIterations=100)
+        with simulator.simulateStepped(scene, maxSteps=1) as simulation:
+            agents = simulation.agentSpecs
+        positions = shapely.MultiPoint([agent.position for agent in agents])
+        # Town01 has no crosswalks, so every road is a line.
+        roads = sorted(
+            simulator.roads,
+            key=lambda road: shapely.LineString(road.points).distance(positions),
+        )
+        contents = worlds_module._toGPUDrive(SceneSpec(agents, roads))
+        assert files == [json.dumps(contents, allow_nan=False)]
+        files.clear()
+
+
 @pytest.mark.parametrize(
     "code, message",
     (
@@ -449,7 +492,7 @@ new Car at (300, 2), facing -90 deg, with speed 5, with behavior Keep(SetSteerAc
     with simulator.simulateStepped(scene, maxSteps=20) as simulation:
         worlds = GPUDriveWorlds()
         positions = [agent.position for agent in simulation.agentSpecs]
-        roads = nearestRoads(simulator.roads, positions)
+        roads = nearestRoads(simulator.roads, simulator.shapes, positions)
         worlds.load([SceneSpec(simulation.agentSpecs, roads)])
         for i in range(20):
             # Left first, then braking to a stop

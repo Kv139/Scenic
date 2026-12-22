@@ -21,6 +21,7 @@ from scenic.simulators.gpudrive.roads import (
     MAX_SEGMENT_LENGTH,
     nearestRoads,
     roadsFromNetwork,
+    roadShapes,
 )
 from scenic.simulators.gpudrive.worlds import (
     MAX_AGENTS,
@@ -133,7 +134,8 @@ def test_roads_in_gpudrive(network):
     roads = roadsFromNetwork(network)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert len(nearestRoads(roads, [(0, 0)])) == len(roads)  # these maps fit whole
+        selected = nearestRoads(roads, roadShapes(roads), [(0, 0)])
+        assert len(selected) == len(roads)  # these maps fit whole
     worlds = load(roads)
     segments = sum(len(road.points) - 1 for road in roads)
     assert worlds._sim.shape_tensor().to_torch()[0, 1] == segments
@@ -267,7 +269,8 @@ def line(y, points=2):
 )
 def test_too_many_roads(roads, count, reach):
     with pytest.warns(UserWarning, match=rf"{count} of {len(roads)} .* {reach}\.0 m"):
-        selected = nearestRoads(roads[::-1], [(0, 0), (5, -300)])
+        shuffled = roads[::-1]
+        selected = nearestRoads(shuffled, roadShapes(shuffled), [(0, 0), (5, -300)])
     assert selected == roads[:count]
     assert len(readRoads(load(selected), RoadType.LANE)) == count
 
@@ -275,6 +278,6 @@ def test_too_many_roads(roads, count, reach):
 def test_nearest_to_any_object():
     roads = [line(y) for y in range(1200)]
     with pytest.warns(UserWarning):
-        selected = nearestRoads(roads, [(0, 0), (0, 1199)])
+        selected = nearestRoads(roads, roadShapes(roads), [(0, 0), (0, 1199)])
     ys = {road.points[0][1] for road in selected}
     assert ys == {*range(MAX_ROADS // 2), *range(1200 - MAX_ROADS // 2, 1200)}

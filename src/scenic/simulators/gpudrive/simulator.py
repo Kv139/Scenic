@@ -2,9 +2,9 @@
 
 from scenic.core.geometry import normalizeAngle
 from scenic.core.simulators import InvalidScenarioError, SimulationCreationError
-from scenic.core.vectors import Vector
+from scenic.core.vectors import Orientation, Vector
 from scenic.domains.driving.simulators import DrivingSimulation, DrivingSimulator
-from scenic.simulators.gpudrive.roads import nearestRoads, roadsFromNetwork
+from scenic.simulators.gpudrive.roads import nearestRoads, roadsFromNetwork, roadShapes
 from scenic.simulators.gpudrive.utils import (
     gpudriveAgentType,
     gpudriveToScenicHeading,
@@ -37,6 +37,7 @@ class GPUDriveSimulator(DrivingSimulator):
     def __init__(self, network):
         super().__init__()
         self.roads = roadsFromNetwork(network)
+        self.shapes = roadShapes(self.roads)
         self.worlds = GPUDriveWorlds()
 
     def createSimulation(self, scene, *, timestep, **kwargs):
@@ -44,7 +45,7 @@ class GPUDriveSimulator(DrivingSimulator):
             raise SimulationCreationError(
                 f"GPUDrive only supports a timestep of {TIMESTEP} s, not {timestep}"
             )
-        return GPUDriveSimulation(scene, self.worlds, self.roads, **kwargs)
+        return GPUDriveSimulation(scene, self.worlds, self.roads, self.shapes, **kwargs)
 
 
 class GPUDriveSimulation(DrivingSimulation):
@@ -58,9 +59,12 @@ class GPUDriveSimulation(DrivingSimulation):
             does. If `None`, the behavior is in charge.
     """
 
-    def __init__(self, scene, worlds, roads, **kwargs):
+    providesOrientation = True
+
+    def __init__(self, scene, worlds, roads, shapes, **kwargs):
         self.worlds = worlds
         self.roads = roads
+        self.shapes = shapes
         self.agentSpecs = []
         self.state = None
         self.actions = None
@@ -76,7 +80,9 @@ class GPUDriveSimulation(DrivingSimulation):
     def setup(self):
         super().setup()
         positions = [agent.position for agent in self.agentSpecs]
-        scene = SceneSpec(self.agentSpecs, nearestRoads(self.roads, positions))
+        scene = SceneSpec(
+            self.agentSpecs, nearestRoads(self.roads, self.shapes, positions)
+        )
         try:
             self.worlds.load([scene])
         except ValueError as e:
@@ -203,14 +209,11 @@ class GPUDriveSimulation(DrivingSimulation):
         i = self.objects.index(obj)
         x, y = self.state.position[i]
         heading = gpudriveToScenicHeading(self.state.yaw[i])
-        yaw, pitch, roll = obj.parentOrientation.globalToLocalAngles(heading, 0, 0)
         turn = normalizeAngle(self.state.yaw[i] - self.lastState.yaw[i])
         return dict(
             position=Vector(x, y, obj.position.z),
             elevation=obj.position.z,
-            yaw=yaw,
-            pitch=pitch,
-            roll=roll,
+            orientation=Orientation._fromHeading(heading),
             velocity=Vector(*self.state.velocity[i]),
             speed=self.state.speed[i],
             angularVelocity=Vector(0, 0, turn / TIMESTEP),
