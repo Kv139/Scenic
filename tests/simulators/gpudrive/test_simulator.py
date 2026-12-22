@@ -624,7 +624,7 @@ def test_rewards(runEpisodes, code, rewards, flags):
     """The last call to the environment's `step` ends the episode, and no time passes."""
     code = f"ego = {CAR}, with speed 10\n{code}"
     ((observations, actual, infos, terminated),) = runEpisodes(code, max_steps=10)
-    assert terminated
+    assert terminated == ("terminate" in code)  # or truncated at the time limit
     assert list(actual) == rewards + [0]
     names = ("hitRoad", "hitVehicle", "hitOther", "goalReached")
     for step, info in enumerate(infos):
@@ -663,12 +663,12 @@ require always not ego.hitVehicle
     endings = []
     for observations, rewards, infos, terminated in runEpisodes(code, 20, max_steps=8):
         fast = observations[0][0] == pytest.approx(0.15)
-        assert terminated == (not fast)
+        assert not terminated  # rejected, or at the time limit
         assert sum(rewards) == (-0.5 if fast else 0)
         assert ("rejected" in infos[-1]) == infos[-1]["hitVehicle"] == fast
         assert not any("rejected" in info for info in infos[:-1])
         assert len(rewards) == (7 if fast else 9)
-        endings.append(terminated)
+        endings.append(fast)
     assert set(endings) == {True, False}
 
 

@@ -211,11 +211,11 @@ Some things to know before training a policy:
 * Scenarios decide when an episode ends, e.g. with :scenic:`terminate when ego.goalReached or ego.hitVehicle`.
   If a requirement is violated instead, the episode is *truncated*, and ``info["rejected"]`` says why.
 * The last call to ``step`` only ends the episode: it repeats the observation, with a reward of 0.
-* ``ScenicGymEnv`` reports its time limit, ``max_steps``, as both truncated and terminated.
-  Training libraries such as Stable-Baselines3 therefore take it for a real ending, after which no more rewards could follow.
+* Reaching the time limit, ``max_steps``, also *truncates* the episode, so training libraries don't take it for a real ending.
 * The ego's behavior still runs while a policy drives, though its actions have no effect.
   It can end the simulation, or reject it through its preconditions and invariants, so it is simplest to give the ego none.
-* ``reset(seed=...)`` doesn't seed Scenic; call ``scenic.setSeed`` for repeatable scenes.
+* ``reset(seed=...)`` makes the scene and episode repeatable, and ``reset()`` continues from there.
+  It seeds Python's and NumPy's global random number generators, as ``scenic.setSeed`` does, so other code in the process that uses them is affected too, but not VerifAI samplers that keep a random state of their own.
 * ``ScenicGymEnv`` keeps the result of every episode (about 80 kB for 200 steps with 2 objects), unless created with ``record_scenic_sim_results=False``.
 * Only ``batch_size=0``, i.e. one scene at a time, is supported.
 * Policies trained with GPUDrive's default settings have seen simplified roads and no pedestrians.

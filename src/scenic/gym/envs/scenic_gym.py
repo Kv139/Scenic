@@ -1,7 +1,8 @@
 from scenic.core.distributions import RejectionException
 from scenic.core.dynamics import GuardViolation, RejectSimulationException
-from scenic.core.simulators import Simulator, Simulation
+from scenic.core.simulators import Simulator, Simulation, TerminationType
 from scenic.core.scenarios import Scenario
+from scenic.core.utils import setSeed
 import gymnasium as gym
 from gymnasium import spaces
 from typing import Callable
@@ -67,10 +68,8 @@ class ScenicGymEnv(gym.Env):
 
                 with self.simulator.simulateStepped(scene, maxSteps=self.max_steps) as simulation:
                     rejections = 0
-                    steps_taken = 0
                     # this first block before the while loop is for the first reset call
                     done = lambda: not (simulation.result is None)
-                    truncated = lambda: (steps_taken >= self.max_steps) # TODO handle cases where it is done right on maxsteps
                     observation = self.get_obs(simulation)
                     info = self.get_info(simulation)
                     actions = yield observation, info
@@ -90,7 +89,6 @@ class ScenicGymEnv(gym.Env):
                             simulation.cleanup()
                             yield observation, reward, False, True, info
                             break
-                        steps_taken += 1
                         observation = self.get_obs(simulation)
                         info = self.get_info(simulation)
                         reward = self.get_reward(simulation)
@@ -100,7 +98,9 @@ class ScenicGymEnv(gym.Env):
                             if self.record_scenic_sim_results:
                                 self.simulation_results.append(simulation.result)
                             # simulation.destroy() # FIXME...might redundant?
-                            actions = yield observation, reward, done(), truncated(), info
+                            # a time limit is a truncation; the scenario ending by itself is a termination
+                            timeLimit = simulation.result.terminationType is TerminationType.timeLimit
+                            actions = yield observation, reward, not timeLimit, timeLimit, info
                             break # a little unclean right here
 
                         actions = yield observation, reward, done(), done(), info
@@ -114,9 +114,10 @@ class ScenicGymEnv(gym.Env):
                 if rejections == MAX_REJECTIONS:
                     raise
 
-    def reset(self, seed=None, options=None): # TODO will setting seed here conflict with VerifAI's setting of seed?
-        # only setting enviornment seed, not torch seed?
+    def reset(self, seed=None, options=None):
         super().reset(seed=seed)
+        if seed is not None:
+            setSeed(seed) # before the next scene is sampled
         if self.loop is None:
             self.loop = self._make_run_loop()
             observation, info = next(self.loop) # not doing self.scene.send(action) just yet

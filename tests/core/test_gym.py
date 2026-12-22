@@ -32,6 +32,14 @@ def finishEpisode(env):
             return steps, result
 
 
+def episode(env, seed=None):
+    """Returns the results of `reset` and of each call to `step`."""
+    results = [env.reset(seed=seed)]
+    while len(results) == 1 or not (results[-1][2] or results[-1][3]):
+        results.append(env.step(None))
+    return results
+
+
 @pytest.mark.parametrize("info", (None, {"key": 1}))
 def test_rejected_simulation(info):
     """It truncates the episode, and the environment can be used again."""
@@ -53,8 +61,19 @@ require always ego.position.y < 1.15
             assert (position, reward) == (pytest.approx(1.2), 6)
             assert lastInfo == {**(info or {}), "rejected": "requirement on line 4"}
         else:
-            assert terminated and lastInfo == info
+            # At the time limit
+            assert (terminated, truncated) == (False, True) and lastInfo == info
     assert endings == {7, 10}
+
+
+@pytest.mark.parametrize("steps", (3, 9))
+def test_scenario_ends_by_itself(steps):
+    """It terminates the episode, also on the last step (9), where the time limit would end it."""
+    env = makeEnv(f"ego = new Object\nterminate after {steps} steps")
+    env.reset()
+    calls, result = finishEpisode(env)
+    assert calls == steps + 1
+    assert result[2:4] == (True, False)
 
 
 def test_simulation_after_a_rejected_one():
@@ -104,3 +123,30 @@ ego = new Object with behavior Wait()
         finishEpisode(env)
     with pytest.raises(PreconditionViolation):
         env.reset()
+
+
+def test_reset_with_seed():
+    """The same seed gives the same episode; no seed continues the random sequence."""
+    code = "ego = new Object at (0, Range(0, 1)), with velocity (0, Range(1, 2), 0)"
+    env = makeEnv(code)
+    first = episode(env, seed=1)
+    assert episode(env, seed=1) == first
+    assert episode(makeEnv(code), seed=1) == first
+    assert episode(env)[0] != first[0]
+    assert episode(env, seed=2)[0] != first[0]
+
+
+def test_reset_with_seed_after_any_episode():
+    """Seeding doesn't depend on how the last episode ended."""
+    env = makeEnv(
+        """
+ego = new Object at (0, Range(0, 1)), with velocity (0, 1, 0)
+require always ego.position.y < 1.5
+"""
+    )
+    seeds = range(10)
+    forward = {seed: episode(env, seed) for seed in seeds}
+    backward = {seed: episode(env, seed) for seed in reversed(seeds)}
+    assert forward == backward
+    rejected = ["rejected" in (results[-1][4] or {}) for results in forward.values()]
+    assert any(rejected) and not all(rejected)
