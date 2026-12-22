@@ -9,6 +9,7 @@ from scenic.core.simulators import (
     DummySimulation,
     DummySimulator,
     Simulation,
+    SimulationCreationError,
     SimulatorGroup,
     TerminatedSimulationException,
 )
@@ -74,6 +75,47 @@ def test_simulator_stepped():
     # Ensure all values are preserved after leaving the context manager
     assert simulation.result is not None
     assert simulation.currentTime == 5
+
+
+def test_simulator_failed_setup():
+    """A failure creating an object cleans up, and later simulations still run."""
+    destroyed = []
+
+    class TestSimulation(DummySimulation):
+        def createObjectInSimulator(self, obj):
+            if len(self.objects) == 2:
+                raise SimulationCreationError("cannot create the second object")
+
+        def destroy(self):
+            destroyed.append(len(self.objects))
+            super().destroy()
+
+    class TestSimulator(DummySimulator):
+        def createSimulation(self, scene, **kwargs):
+            return TestSimulation(scene, **kwargs)
+
+    scene = sampleSceneFrom(
+        """
+        behavior Foo():
+            take 1
+        ego = new Object with behavior Foo
+        new Object at 10@10
+        """
+    )
+    with pytest.raises(SimulationCreationError, match="second object"):
+        TestSimulator().simulate(scene, maxSteps=1)
+    assert destroyed == [2]
+    result = DummySimulator().simulate(scene, maxSteps=1)
+    assert result is not None
+
+    # A start refused because another simulation is running leaves that one alone.
+    with DummySimulator().simulateStepped(scene, maxSteps=2) as simulation:
+        with pytest.raises(AssertionError):
+            TestSimulator().simulate(scene, maxSteps=1)
+        simulation.advance()
+        simulation.advance()
+    assert simulation.currentTime == 2
+    assert destroyed == [2]
 
 
 def test_simulator_set_property():

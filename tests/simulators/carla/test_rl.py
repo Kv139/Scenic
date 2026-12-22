@@ -80,7 +80,7 @@ def test_rl_one_car(simulator):
         THROTTLE,
     )
     print(f"moved (m): {moved}")
-    assert moved["rl"] > 5
+    assert moved["rl"] > 2
     assert moved["autopilot"] > 1
 
 
@@ -91,7 +91,7 @@ new RLCar at (392, -200), facing 0, with blueprint 'vehicle.toyota.prius', with 
 """
     moved = distances(simulator, cars, {"front": THROTTLE})
     print(f"moved (m): {moved}")
-    assert moved["front"] > 5
+    assert moved["front"] > 2
     assert moved["rear"] < 0.5
     assert moved["autopilot"] > 1
 

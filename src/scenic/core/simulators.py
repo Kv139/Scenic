@@ -412,6 +412,7 @@ class Simulation(abc.ABC):
         self.result = None
         self.scene = scene
         self.objects = []
+        self.agents = []
         self.trajectory = []
         self.records = defaultdict(list)
         self.currentTime = 0
@@ -430,13 +431,14 @@ class Simulation(abc.ABC):
         self.divergenceTolerance = divergenceTolerance
         self.continueAfterDivergence = continueAfterDivergence
 
+        # Prepare global veneer state for running the simulation.
+        import scenic.syntax.veneer as veneer
+
+        veneer.beginSimulation(self)
+
         # Do the actual setup and execution of the simulation inside a try-finally
         # statement so that we roll back global state even if an error occurs.
         try:
-            # Prepare global veneer state for running the simulation.
-            import scenic.syntax.veneer as veneer
-
-            veneer.beginSimulation(self)
             self.dynamicScenario = self.scene.dynamicScenario
 
             # Create objects and perform simulator-specific initialization.
@@ -454,6 +456,15 @@ class Simulation(abc.ABC):
             # to aid in debugging.
             self.cleanup()
             e.simulation = self
+            raise
+        except Exception:
+            # Destroy the objects already created, so they don't outlive the error.
+            try:
+                self.cleanup()
+            except Exception as cleanupError:
+                warnings.warn(
+                    f"cleanup after failed simulation setup raised {cleanupError!r}"
+                )
             raise
 
     def _run(self):

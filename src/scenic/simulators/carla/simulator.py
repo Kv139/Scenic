@@ -118,6 +118,7 @@ class CarlaSimulation(DrivingSimulation):
         self.scenario_number = scenario_number
         self.cameraManager = None
         self.actions = None  # set by ScenicGymEnv, read by RLBehavior
+        self.cleanups = []  # functions run first in destroy, e.g. by PCLABehavior
 
         super().__init__(scene, **kwargs)
 
@@ -349,6 +350,8 @@ class CarlaSimulation(DrivingSimulation):
         return values
 
     def destroy(self):
+        for cleanup in self.cleanups:
+            cleanup()
         for obj in self.objects:
             if obj.sensors:
                 for sensor in obj.sensors.values():
