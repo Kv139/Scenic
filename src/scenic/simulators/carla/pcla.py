@@ -14,6 +14,7 @@ import scenic.simulators.carla.utils.utils as _utils
 
 _agentModules = {}  # agent name -> module; each agent file is imported once
 _activeDriver = None  # PCLA's CarlaDataProvider and GameTime are process-wide
+_worldRouting = {}  # world id -> (route planner, (lat_ref, lon_ref)); latest world only
 
 
 def _importPCLA(root):
@@ -49,6 +50,22 @@ def _loadAgent(PCLA, name):
     return _agentModules[name], configPath
 
 
+def _routing(world):
+    """The route planner and lat/lon reference for ``world``, made once per world."""
+    if world.id not in _worldRouting:
+        from leaderboard_codes.route_manipulation import (
+            GlobalRoutePlanner,
+            GlobalRoutePlannerDAO,
+            _get_latlon_ref,
+        )
+
+        planner = GlobalRoutePlanner(GlobalRoutePlannerDAO(world.get_map(), 1.0))
+        planner.setup()
+        _worldRouting.clear()
+        _worldRouting[world.id] = (planner, _get_latlon_ref(world))
+    return _worldRouting[world.id]
+
+
 class PCLADriver:
     """Drives one vehicle with the PCLA agent ``name`` (``<agent>_<variant>[_seed]``).
 
@@ -77,8 +94,18 @@ class PCLADriver:
         PCLA.GameTime.restart()
         locations = [vehicle.get_location()]
         locations += [_utils.scenicToCarlaLocation(toVector(p)) for p in points]
+        # As PCLA's interpolate_trajectory, with the planner's state reset as in a new one
+        from leaderboard_codes.local_planner import RoadOption
+        from leaderboard_codes.route_manipulation import location_route_to_gps
+
+        planner, (latRef, lonRef) = _routing(self.world)
+        planner._previous_decision = RoadOption.VOID
+        planner._intersection_end_node = -1
+        route = []
+        for start, end in zip(locations, locations[1:]):
+            route += [(wp.transform, opt) for wp, opt in planner.trace_route(start, end)]
         self.agent_instance.set_global_plan(
-            *PCLA.interpolate_trajectory(self.world, locations)
+            location_route_to_gps(route, latRef, lonRef), route
         )
         # PCLA's methods use only world, vehicle and agent_instance
         PCLA.PCLA.setup_sensors(self)
